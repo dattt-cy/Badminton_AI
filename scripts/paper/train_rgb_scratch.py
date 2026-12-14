@@ -29,11 +29,12 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for path in (REPO_ROOT / "src", REPO_ROOT / "scripts" / "training"):
+for path in (REPO_ROOT / "src", REPO_ROOT / "scripts" / "training", REPO_ROOT / "scripts" / "paper"):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
 from ai_classifier.models.badminton_hitnet import BadmintonHitNetV2  # noqa: E402
+from backbone_ablation import ABLATIONS, ablate  # noqa: E402
 from train_kap_scratch import confusion_metrics, seed_everything  # noqa: E402
 
 MEAN = torch.tensor([0.43, 0.43, 0.40]).view(3, 1, 1, 1)
@@ -50,6 +51,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--ablation", choices=ABLATIONS, default="full", help="Backbone block to remove.")
     return parser.parse_args()
 
 
@@ -124,8 +126,10 @@ def main() -> None:
                               persistent_workers=True, drop_last=True)
     val_loader = DataLoader(val_set, batch_size=64, num_workers=args.workers)
 
-    model = RGBEncoder().to(device)
-    print(f"[model] params={sum(p.numel() for p in model.parameters())}", flush=True)
+    model = RGBEncoder()
+    ablate(model.net, args.ablation)
+    model.to(device)
+    print(f"[model] ablation={args.ablation} seed={args.seed} params={sum(p.numel() for p in model.parameters())}", flush=True)
     counts = np.bincount(stroke[split == "train"], minlength=8)
     weights = torch.tensor(len(train_set) / (8 * counts), dtype=torch.float32, device=device)
     loss_fn = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.1)
