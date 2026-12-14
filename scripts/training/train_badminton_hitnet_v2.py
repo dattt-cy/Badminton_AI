@@ -479,11 +479,15 @@ def parse_args() -> argparse.Namespace:
         help="Add every cached <window-cache>/extra_v3/*.npy window as no_hit (the mined/near-miss set "
              "an earlier run cached) instead of rebuilding extra negatives.",
     )
+    parser.add_argument("--ablation", default="full", help="Backbone block to remove; see scripts/paper/backbone_ablation.py.")
+    parser.add_argument("--seed", type=int, default=None, help="Seed for initialisation and shuffling.")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.seed is not None:
+        random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     logger = Logger(out_dir / "train.log")
@@ -561,7 +565,13 @@ def main() -> None:
         dropout=args.dropout,
         spatial_dim=160,
         temporal_dim=224,
-    ).to(device)
+    )
+    if args.ablation != "full":
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "paper"))
+        from backbone_ablation import ablate
+        ablate(model, args.ablation)
+    model.to(device)
+    logger.log(f"[*] Ablation: {args.ablation} | Seed: {args.seed}")
 
     if args.init_checkpoint is not None:
         init = torch.load(args.init_checkpoint, map_location=device, weights_only=False)
