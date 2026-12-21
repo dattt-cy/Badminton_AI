@@ -3,6 +3,7 @@
 from ai_classifier.analytics import (
     analyze_coachai_plus_tactics,
     analyze_scoreboard,
+    build_match_analysis,
     build_tactical_analytics,
     extract_tactical_patterns,
     suppress_weak_duplicate_serves,
@@ -152,6 +153,72 @@ def test_scoreboard_first_row_follows_the_change_of_ends():
     assert by_rally[2]["winner"] == "lower" and by_rally[2]["score_text"] == "15 - 21"
     assert by_rally[4]["winner"] == "upper" and by_rally[4]["score_text"] == "1 - 0"
     assert by_rally[5]["winner"] == "upper" and by_rally[5]["score_text"] == "2 - 0"
+
+
+def test_scoreboard_keeps_the_winner_after_players_are_turned_back_to_fixed_ends():
+    # The same match through the full analysis: the hits of game two are turned back to the
+    # players' starting ends, so the scoreboard rows must not be turned a second time.
+    predictions = []
+    for rally, server, start in [(1, "lower", 0), (2, "lower", 30), (3, "lower", 60),
+                                 (4, "upper", 400), (5, "upper", 430), (6, "upper", 460)]:
+        receiver = "upper" if server == "lower" else "lower"
+        for offset, stroke, hitter in ((0, "serve", server), (30, "lift", receiver), (60, "smash", server)):
+            frame = start * 30 + offset
+            predictions.append({"refined_frame": frame, "frame": frame, "stroke": stroke, "hitter": hitter,
+                                "rally": rally, "confidence": 0.9})
+    ocr = {
+        "initial_score": [19, 15],
+        "events": [
+            {"time_seconds": 3.0, "previous_score": [19, 15], "score": [20, 15], "point_winner": "first", "game": 1},
+            {"time_seconds": 33.0, "previous_score": [20, 15], "score": [21, 15], "point_winner": "first", "game": 1},
+            {"time_seconds": 403.0, "previous_score": [0, 0], "score": [1, 0], "point_winner": "first", "game": 2},
+            {"time_seconds": 433.0, "previous_score": [1, 0], "score": [2, 0], "point_winner": "first", "game": 2},
+        ],
+    }
+    board = build_match_analysis(predictions, {"upper": "U", "lower": "L"}, scoreboard_ocr=ocr)["scoreboard"]
+    assert [r["winner"] for r in board["rallies"]] == ["lower"] * 6
+    assert board["rallies"][1]["score_text"] == "15 - 21"
+    assert board["rallies"][4]["score_text"] == "0 - 2"
+
+
+def _one_vote_clip():
+    """The upper player (first row) wins rally 1, but the next server is detected on the wrong side."""
+    predictions = []
+    for rally, server in ((1, "lower"), (2, "lower")):
+        for offset, stroke, hitter in ((0, "serve", server), (30, "lift", "upper"), (60, "smash", server)):
+            predictions.append({"refined_frame": rally * 900 + offset, "stroke": stroke, "hitter": hitter, "rally": rally})
+    return predictions, {
+        "initial_score": [14, 17],
+        "events": [{"time_seconds": 33.0, "previous_score": [14, 17], "score": [15, 17], "point_winner": "first"}],
+    }
+
+
+def test_scoreboard_names_outrank_a_single_server_vote():
+    predictions, ocr = _one_vote_clip()
+    ocr["row_names"] = [["AXELSEN", "AXELSEM"], ["ANTONSEN"]]
+    names = {"upper": "Viktor Axelsen", "lower": "Anders Antonsen"}
+    result = analyze_scoreboard(predictions, names, scoreboard_ocr=ocr)
+    assert result["rallies"][0]["winner"] == "upper"
+    assert result["rallies"][0]["score_text"] == "15 - 17"
+    assert result["estimated_score"]["ocr_first_row_certain"] is True
+
+
+def test_scoreboard_without_matching_names_marks_a_single_vote_uncertain():
+    predictions, ocr = _one_vote_clip()
+    ocr["row_names"] = [["AXELSEN"], ["ANTONSEN"]]
+    result = analyze_scoreboard(predictions, {"upper": "Player A", "lower": "Player B"}, scoreboard_ocr=ocr)
+    assert result["estimated_score"]["ocr_first_row_certain"] is False
+
+
+def test_first_row_side_from_scoreboard_names():
+    from ai_classifier.analytics.match_analysis import first_row_side_from_names
+
+    names = {"upper": "Lee Zii Jia", "lower": "Viktor Axelsen"}
+    assert first_row_side_from_names([["LEE ZJ:"], ["AXELSEN"]], names) == "upper"
+    assert first_row_side_from_names([["AXELSEN"], []], names) == "lower"
+    assert first_row_side_from_names([["LEE ZJ"], ["LEE CW"]], {"upper": "Lee Zii Jia", "lower": "Lee Chong Wei"}) is None
+    assert first_row_side_from_names([["NGUYEN T.L."], ["NG K.L."]], {"upper": "Nguyễn Thùy Linh", "lower": "Ng Ka Long"}) == "upper"
+    assert first_row_side_from_names(None, names) is None
 
 
 def test_build_tactical_analytics_full_pipeline():
