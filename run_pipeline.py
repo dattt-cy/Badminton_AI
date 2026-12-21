@@ -42,7 +42,9 @@ from ai_classifier.analytics import (  # noqa: E402
     calibrate_bwf_scoreboard_rois,
     crop_score_roi,
     extract_score_events,
+    name_plate_roi,
     pick_scoreboard_layout,
+    read_row_names,
     refine_strokes_by_physics,
     suppress_weak_duplicate_serves,
     TacticalSequenceDecoder,
@@ -459,11 +461,15 @@ def analyze_badminton_video(
         score_rois = calibrate_bwf_scoreboard_rois(probe_h, probe_w)
     ocr_interval = max(1, score_ocr_interval)
     score_crops: dict[str, dict[int, Any]] = {name: {} for name in score_rois}
+    # The names do not change during a match, so far fewer samples do.
+    name_crops: dict[str, list[Any]] = {name: [] for name in score_rois}
 
     def keep_score_crop(frame_index: int, frame) -> None:
         if frame_index % ocr_interval == 0:
             for name, roi in score_rois.items():
                 score_crops[name][frame_index] = crop_score_roi(frame, roi)
+                if frame_index % (ocr_interval * 10) == 0:
+                    name_crops[name].append(crop_score_roi(frame, name_plate_roi(roi, frame.shape[1])))
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -881,6 +887,7 @@ def analyze_badminton_video(
                 roi_crops=score_crops[layout],
                 layout=layout,
             )
+            scoreboard_ocr["row_names"] = read_row_names(name_crops[layout])
             print(
                 f"[+] Scoreboard OCR: {scoreboard_ocr.get('successful_reads', 0)} reads, "
                 f"initial={scoreboard_ocr.get('initial_score')}, "

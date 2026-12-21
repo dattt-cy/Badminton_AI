@@ -9,7 +9,10 @@ Provides high-level match intelligence extracted from rally and stroke predictio
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from typing import Any
 
 ATTACK_AND_WINNING_STROKES = {"smash", "net_attack", "drive", "drop"}
@@ -192,6 +195,7 @@ def normalize_player_ends(
         board = analyze_scoreboard(
             predictions, names, fps=fps, total_frames=total_frames,
             scoreboard_ocr=scoreboard_ocr, game_break_seconds=game_break_seconds,
+            swapped_rallies={int(rallies[i][0].get("rally", 0)) for i, done in enumerate(swapped) if done},
         )
         rows = {int(r["rally_id"]): r for r in board["rallies"]}
         for position, i in enumerate(third):
@@ -224,23 +228,80 @@ def end_change_index(ocr_event: dict[str, Any]) -> int:
     return game - 1 + (1 if game >= 3 and max(int(previous[0]), int(previous[1])) >= 11 else 0)
 
 
-def first_row_side_at(start_side: str, ocr_event: dict[str, Any]) -> str:
-    """The court side of the scoreboard's first row when ``ocr_event`` was scored."""
-    return start_side if end_change_index(ocr_event) % 2 == 0 else opponent_of(start_side)
+def first_row_side_at(start_side: str, ocr_event: dict[str, Any], rally_swapped: bool = False) -> str:
+    """The side of the scoreboard's first row when ``ocr_event`` was scored.
+
+    That is a court side, or the player's fixed side when :func:`normalize_player_ends`
+    already turned the event's rally back (``rally_swapped``).
+    """
+    changed = (end_change_index(ocr_event) % 2 == 1) != rally_swapped
+    return opponent_of(start_side) if changed else start_side
+
+
+# Lead of the server votes above which they outrank the names: names only say where the user
+# placed the players, which can be entered the wrong way round.
+CLEAR_VOTE_MARGIN = 3
+NAME_MATCH_MARGIN = 0.5
+
+
+def _name_tokens(text: str) -> list[str]:
+    plain = unicodedata.normalize("NFKD", text.replace("Đ", "D").replace("đ", "d"))
+    plain = "".join(c for c in plain if not unicodedata.combining(c)).upper()
+    return [token for token in re.findall(r"[A-Z]+", plain) if len(token) >= 2]
+
+
+def _name_similarity(texts: list[str], name: str) -> float:
+    """How well scoreboard readings show ``name`` (0-1): the best word match, averaged over the readings.
+
+    Scoreboards print the surname, so one matching word is enough; OCR may misread a letter
+    of a long word, while a short one such as "LEE" has to be exact.
+    """
+    def similarity(a: str, b: str) -> float:
+        if min(len(a), len(b)) <= 3:
+            return float(a == b)
+        ratio = SequenceMatcher(None, a, b).ratio()
+        return ratio if ratio >= 0.75 else 0.0
+
+    tokens = _name_tokens(name)
+    scores = [max((similarity(a, b) for a in _name_tokens(text) for b in tokens), default=0.0) for text in texts]
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def first_row_side_from_names(row_names: Any, player_names: dict[str, str]) -> str | None:
+    """The side at the start of the video of the player named in the scoreboard's first row, or
+    None when the names read there do not tell the two players apart."""
+    if not isinstance(row_names, (list, tuple)) or len(row_names) != 2:
+        return None
+    first, second = row_names
+    upper, lower = player_names.get("upper") or "", player_names.get("lower") or ""
+    upper_first = _name_similarity(first, upper) + _name_similarity(second, lower)
+    lower_first = _name_similarity(first, lower) + _name_similarity(second, upper)
+    if abs(upper_first - lower_first) < NAME_MATCH_MARGIN:
+        return None
+    return "upper" if upper_first > lower_first else "lower"
 
 
 def infer_ocr_first_row_side(
     rallies: list[list[dict[str, Any]]],
     ocr_events: list[dict[str, Any]],
     fps: float,
-) -> str:
+    *,
+    row_names: Any = None,
+    player_names: dict[str, str] | None = None,
+    swapped_rallies: set[int] | frozenset[int] = frozenset(),
+) -> tuple[str, bool]:
     """Decide which court side the scoreboard's first row belongs to in the first game.
+
+    Returns the side and whether the evidence is good enough to rely on.
 
     Broadcast scoreboards list players in a fixed order unrelated to the
     camera, so each OCR point change is compared with the next rally's server
     (the rally winner serves next) and the majority vote wins. The players change
     ends after every game, so each vote is turned back to the first game's ends
     first; :func:`first_row_side_at` gives the side at a later point.
+
+    One wrong server flips the whole score of a short clip, so unless the votes are
+    clear, the player names read next to the score decide.
     """
     votes: Counter[str] = Counter()
     used: set[int] = set()
@@ -257,9 +318,17 @@ def infer_ocr_first_row_side(
                 used.add(ev_idx)
                 first_won = ev.get("point_winner") in ("first", "upper")
                 side = next_server if first_won else opponent_of(next_server)
-                votes[side if end_change_index(ev) % 2 == 0 else opponent_of(side)] += 1
+                votes[first_row_side_at(side, ev, int(rallies[i][0].get("rally", 1)) in swapped_rallies)] += 1
                 break
-    return "lower" if votes["lower"] > votes["upper"] else "upper"
+    voted = "lower" if votes["lower"] > votes["upper"] else "upper"
+    margin = abs(votes["lower"] - votes["upper"])
+    if margin >= CLEAR_VOTE_MARGIN:
+        return voted, True
+    named = first_row_side_from_names(row_names, player_names or {})
+    if named is not None:
+        # The names give the ends at the start of the video, which may be in a later game.
+        return (first_row_side_at(named, ocr_events[0]) if ocr_events else named), True
+    return voted, margin >= 2
 
 
 def analyze_scoreboard(
@@ -271,12 +340,14 @@ def analyze_scoreboard(
     edge_window_seconds: float = 5.0,
     scoreboard_ocr: dict[str, Any] | None = None,
     game_break_seconds: float = GAME_BREAK_SECONDS,
+    swapped_rallies: set[int] | frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     """Estimate rally outcomes and align scores with OCR scoreboard evidence & Badminton server rules.
 
     A pause of at least ``game_break_seconds`` between rallies starts a new game
     (see :func:`_game_of_each_rally`), which starts from 0-0. An OCR score change is
-    only used for a rally of the game the scoreboard was showing.
+    only used for a rally of the game the scoreboard was showing. ``swapped_rallies`` are
+    those whose hits :func:`normalize_player_ends` already turned back to fixed players.
     """
     names = player_names or {"upper": "Upper Player", "lower": "Lower Player"}
     rallies_dict: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -287,14 +358,15 @@ def analyze_scoreboard(
     rally_keys = sorted(rallies_dict.keys())
     ocr_events: list[dict[str, Any]] = (scoreboard_ocr or {}).get("events", []) if isinstance(scoreboard_ocr, dict) else []
     initial_score = (scoreboard_ocr or {}).get("initial_score") if isinstance(scoreboard_ocr, dict) else None
-    first_row_side = (
-        infer_ocr_first_row_side([rallies_dict[k] for k in rally_keys], ocr_events, fps)
-        if ocr_events else "upper"
+    first_row_side, first_row_certain = infer_ocr_first_row_side(
+        [rallies_dict[k] for k in rally_keys], ocr_events, fps,
+        row_names=(scoreboard_ocr or {}).get("row_names") if isinstance(scoreboard_ocr, dict) else None,
+        player_names=names, swapped_rallies=swapped_rallies,
     )
 
-    def to_court_order(score: Any, ocr_event: dict[str, Any] | None = None) -> Any:
+    def to_court_order(score: Any, ocr_event: dict[str, Any] | None = None, rally_swapped: bool = False) -> Any:
         """Reorder an OCR (first row, second row) score as (upper, lower) at ``ocr_event``'s ends."""
-        side = first_row_side_at(first_row_side, ocr_event) if ocr_event else first_row_side
+        side = first_row_side_at(first_row_side, ocr_event, rally_swapped) if ocr_event else first_row_side
         if side == "lower" and isinstance(score, (list, tuple)) and len(score) == 2:
             return [score[1], score[0]]
         return score
@@ -373,10 +445,10 @@ def analyze_scoreboard(
         if matched_ev:
             point_w = matched_ev.get("point_winner", "first")
             first_won = point_w in ("first", "upper")
-            row_side = first_row_side_at(first_row_side, matched_ev)
+            row_side = first_row_side_at(first_row_side, matched_ev, r_id in swapped_rallies)
             winner = row_side if first_won else opponent_of(row_side)
             reason = f"ocr_confirmed_{winner}"
-            score = to_court_order(matched_ev["score"], matched_ev)
+            score = to_court_order(matched_ev["score"], matched_ev, r_id in swapped_rallies)
             curr_score = [int(score[0]), int(score[1])]
             complete = True
             is_estimated = False
@@ -478,6 +550,8 @@ def analyze_scoreboard(
             "game_number": game_number,
             "scope": "current_game",
             "ocr_first_row_side": first_row_side if ocr_events else None,
+            # False: the score may belong to the players the other way round.
+            "ocr_first_row_certain": first_row_certain if ocr_events or initial_score else None,
         },
         "rallies": rally_summaries,
     }
@@ -983,6 +1057,9 @@ def build_match_analysis(
         fps=fps,
         total_frames=total_frames,
         scoreboard_ocr=scoreboard_ocr,
+        swapped_rallies={
+            rally for span in ends_swapped for rally in range(span["from_rally"], span["to_rally"] + 1)
+        },
     )
     patterns = extract_tactical_patterns(predictions)
     spatial = analyze_spatial_court_grid(predictions)
