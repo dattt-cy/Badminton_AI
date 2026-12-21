@@ -22,7 +22,9 @@ from .scoreboard import (
     calibrate_bwf_scoreboard_rois,
     crop_score_roi,
     extract_score_events,
+    name_plate_roi,
     pick_scoreboard_layout,
+    read_row_names,
 )
 
 __all__ = [
@@ -45,7 +47,9 @@ __all__ = [
     "ScoreChangeTracker",
     "calibrate_bwf_scoreboard_roi",
     "calibrate_bwf_scoreboard_rois",
+    "name_plate_roi",
     "pick_scoreboard_layout",
+    "read_row_names",
     "crop_score_roi",
     "extract_score_events",
 ]
