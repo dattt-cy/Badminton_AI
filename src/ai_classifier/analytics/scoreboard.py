@@ -149,6 +149,35 @@ def crop_score_roi(frame: Any, roi: tuple[int, int, int, int]) -> Any:
     return frame[y1:y2, x1:x2].copy()
 
 
+# The player names stand left of the score columns, within this share of the frame width.
+NAME_PLATE_WIDTH_SHARE = 0.2
+
+
+def name_plate_roi(score_roi: tuple[int, int, int, int], width: int) -> tuple[int, int, int, int]:
+    """The part of the scoreboard with the player names, for a score ROI in frame pixels."""
+    y1, y2, x1, _ = score_roi
+    return y1, y2, max(0, x1 - int(NAME_PLATE_WIDTH_SHARE * width)), x1
+
+
+def read_row_names(crops: list[Any], samples: int = 7) -> list[list[str]]:
+    """What the scoreboard's first and second row show left of the score, one text per frame
+    that could be read, from up to ``samples`` evenly spread :func:`name_plate_roi` crops."""
+    reader = _ocr_reader()
+    rows: list[list[str]] = [[], []]
+    step = max(1, len(crops) // samples)
+    for crop in crops[::step][:samples]:
+        if not crop.size:
+            continue
+        words: list[list[str]] = [[], []]
+        for box, text, _ in reader.readtext(crop):
+            middle = (box[0][1] + box[2][1]) / 2 / crop.shape[0]
+            words[0 if middle < 0.45 else 1].append(text)
+        for row, found in zip(rows, words):
+            if found:
+                row.append(" ".join(found))
+    return rows
+
+
 def read_score_from_frame(
     frame: Any,
     roi: tuple[int, int, int, int],
