@@ -341,6 +341,7 @@ class ScoreChangeTracker:
     resync_confirmations: int = 4
     initial: Score | None = None
     initial_frame: int | None = None
+    initial_reads: int = 0
     current: Score | None = None
     candidate: Score | None = None
     confirmations: int = 0
@@ -383,10 +384,12 @@ class ScoreChangeTracker:
             self.finished_games.append(previous)
             self.game += 1
             self.game_points = 0
-        elif not self.events:
-            # Nothing was recorded from the first reading, so it was the misread.
+        elif not self.events and (lowered or self.initial_reads < self.resync_confirmations):
+            # Nothing was recorded from the first reading, so it was the misread. A first reading that
+            # stayed on screen and then went up was real: points were missed after it (an edited video).
             self.initial = score
             self.initial_frame = frame
+            self.initial_reads = self.resync_count
         self.resyncs.append({
             "frame": frame,
             "time_seconds": round(frame / fps, 3) if fps > 0 else None,
@@ -435,12 +438,14 @@ class ScoreChangeTracker:
         if self.current is None:
             self.initial = score
             self.initial_frame = frame
+            self.initial_reads = 1
             self.current = score
             if column is not None:
                 # A video can start in a later game.
                 self.game = column + 1
             return
         if score == self.current:
+            self.initial_reads += not self.events
             self.candidate = None
             self.confirmations = 0
             self.resync_candidate = None
