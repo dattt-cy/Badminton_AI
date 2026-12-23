@@ -118,6 +118,27 @@ def test_score_tracker_replaces_a_misread_first_reading():
     assert tracker.events == []
 
 
+def test_score_tracker_keeps_a_first_reading_that_stayed_on_screen():
+    # An edited video: 2-5 is shown for the whole first rally, then a cut skips a point to 3-6.
+    tracker = ScoreChangeTracker(confirmations_required=2, resync_confirmations=4)
+    for frame in range(250, 500, 25):
+        tracker.observe((2, 5), frame=frame, fps=25.0)
+    for frame in range(500, 700, 25):
+        tracker.observe((3, 6), frame=frame, fps=25.0)
+    assert tracker.initial == (2, 5)
+    assert tracker.initial_frame == 250
+    assert tracker.current == (3, 6)
+
+
+def test_score_tracker_drops_the_previous_games_score_shown_before_the_start():
+    tracker = ScoreChangeTracker(confirmations_required=2, resync_confirmations=4)
+    for frame in range(0, 250, 25):
+        tracker.observe((21, 15), frame=frame, fps=25.0)
+    for frame in range(250, 500, 25):
+        tracker.observe((0, 0), frame=frame, fps=25.0)
+    assert tracker.initial == (0, 0)
+
+
 def test_score_tracker_follows_the_reset_of_a_new_game():
     tracker = ScoreChangeTracker(confirmations_required=1, resync_confirmations=3)
     tracker.observe((20, 19), frame=0, fps=25.0)
