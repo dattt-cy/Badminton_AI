@@ -585,6 +585,7 @@ def analyze_badminton_video(
                     [event.frame for event in cluster_events],
                     total_frames,
                     contact_refine_radius=contact_refine_radius,
+                    lazy=True,
                 )
             for event in cluster_events:
                 if use_tta and full_tta:

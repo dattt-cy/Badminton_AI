@@ -239,6 +239,7 @@ class AlignedVideoPipeline:
         # video.  They intentionally store compact numpy records, not decoded
         # video frames, so a long match does not consume gigabytes of RAM.
         self._pose_cache: dict[int, dict] = {}
+        self._pose_pending: list[tuple[int, int]] = []  # frame spans whose pose is still to run
         self._shuttle_cache: dict[int, tuple[float, float]] = {}
         self._tracknet_resize_cache: dict[int, np.ndarray] = {}
         self._reader: SequentialFrameReader | None = None
@@ -319,14 +320,12 @@ class AlignedVideoPipeline:
             return record
 
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.empty((0, 4))
-        for index, kpts_t in enumerate(res.keypoints.data):
+        # One transfer per frame: each .cpu() waits for the GPU.
+        for index, person in enumerate(res.keypoints.data.cpu().numpy()):
             if index >= len(boxes):
                 continue
-            kpts = kpts_t[:, :2].cpu().numpy()
-            conf = (
-                kpts_t[:, 2].cpu().numpy()
-                if kpts_t.shape[-1] >= 3 else np.ones(17, dtype=np.float32)
-            )
+            kpts = person[:, :2]
+            conf = person[:, 2] if person.shape[-1] >= 3 else np.ones(17, dtype=np.float32)
             if conf[15] >= 0.20 and conf[16] >= 0.20:
                 ankles = (kpts[15] + kpts[16]) / 2.0
             elif conf[15] >= 0.20:
@@ -387,11 +386,16 @@ class AlignedVideoPipeline:
         contact_refine_radius: int = 6,
         chunk_frames: int = 192,
         cache_shuttle: bool = False,
+        lazy: bool = False,
     ) -> dict[str, int]:
         """Precompute pose once for the union of all hit windows.
 
         This is intended for a brand-new video: the cache is built in memory in
         the same run, then reused by every event. No persistent cache is needed.
+
+        With ``lazy`` each pose group runs when :meth:`extract_features` first needs one of
+        its frames, in the same groups. Events taken in frame order then use the frames just
+        decoded for their pose, where the whole region first meant decoding it twice.
         """
         radius = max(0, int(contact_refine_radius))
         if self.context_window:
@@ -402,6 +406,13 @@ class AlignedVideoPipeline:
         )
         requested = sum(end - start + 1 for start, end in ranges)
         print(f"[*] Precomputing shared pose: {len(ranges)} regions, {requested} unique frames")
+        if lazy:
+            self._pose_pending = [
+                (start, min(region_end, start + POSE_GROUP_FRAMES - 1))
+                for region_start, region_end in ranges
+                for start in range(region_start, region_end + 1, POSE_GROUP_FRAMES)
+            ]
+            return {"regions": len(ranges), "unique_frames": requested}
         for region_start, region_end in ranges:
             chunk_start = region_start
             while chunk_start <= region_end:
@@ -439,6 +450,16 @@ class AlignedVideoPipeline:
             "pose_frames": len(self._pose_cache),
             "shuttle_frames": len(self._shuttle_cache),
         }
+
+    def _run_pending_pose(self, cap: cv2.VideoCapture, last_frame: int) -> None:
+        """Pose for the lazy groups that start at or before ``last_frame``."""
+        while self._pose_pending and self._pose_pending[0][0] <= last_frame:
+            start, end = self._pose_pending.pop(0)
+            frames, indices = self._read_range(cap, start, end)
+            if not frames:
+                continue
+            for frame_index, result in zip(indices, _pose_groups(self.pose_model, [frames])[0]):
+                self._pose_cache[frame_index] = self._decode_pose_result(result)
 
     def set_event_frames(self, frames: list[int]) -> None:
         """Register every candidate hit of the video so a long context window can stop at its neighbours."""
@@ -492,6 +513,7 @@ class AlignedVideoPipeline:
         start_f = max(0, hf_clip - decode_before - refine_radius)
         end_f = min(total_frames - 1, hf_clip + decode_after + refine_radius)
 
+        self._run_pending_pose(cap, end_f)
         frames_bgr, frame_indices = self._read_range(cap, start_f, end_f)
 
         if len(frames_bgr) < 20:
