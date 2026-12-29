@@ -19,8 +19,10 @@ import bisect
 import copy
 import json
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -237,6 +239,12 @@ SEGMENT_DEAD_SECONDS = 6.0
 PROGRESS_REPORT_SECONDS = 2.0
 # Closed clusters are looked for every this many scored batches (4 x 32 frames).
 CLUSTER_CHECK_BATCHES = 4
+# Clusters that may wait for classification while the scan goes on. Few, so that a viewer's
+# seek is not queued behind a long backlog.
+MAX_WAITING_CLUSTERS = 2
+# Provisional reports redo the match-level steps over all hits so far, which grows with the
+# match; they are spaced to take at most about a tenth of the time.
+REPORT_COST_FACTOR = 10
 # A viewer's seek into unscanned video starts a pass this far before the seek point, so the
 # rally around it closes; seeks the running pass reaches within FOCUS_SOON_SECONDS of video
 # do not interrupt it.
@@ -442,6 +450,10 @@ def analyze_badminton_video(
 
     # 1. Set-up: the hit detector, court geometry and the KAP pipeline are ready before
     # the scan starts, so rallies can be classified while the scan is still running.
+    # Classification has its own thread, with torch's usual thread count: the scan sets its own to 1.
+    classifier_thread = ThreadPoolExecutor(
+        1, thread_name_prefix="classify", initializer=torch.set_num_threads, initargs=(torch.get_num_threads(),)
+    )
     print("\n--- STEP 1/5: HIT DETECTOR, COURT DETECTION & POSE/KAP PIPELINE INIT ---")
     hit_model, hit_meta = _load_hit_model("hit", Path(hit_checkpoint), device)
     n_frames = int(hit_meta.get("frames", 16))
@@ -537,10 +549,14 @@ def analyze_badminton_video(
         strong: list[int] = []              # sorted centres with a strong score
         runs: list[list[int]] = []          # sorted, merged [first, last] scanned centres
         cluster_candidates: dict[int, list[HitEvent]] = {}  # first strong centre -> candidates
+        finished_clusters: set[int] = set()  # first strong centres whose hits are classified
+        pending: list[Future] = []           # classification and report tasks, in order
+        state_lock = threading.Lock()        # scores, strong and runs: written by the scan thread
         classified: list[dict[str, Any]] = []
         stream = {
             "reported_hits": 0,
             "last_report": 0.0,
+            "report_cost": 0.0,
             "classify_time": 0.0,
             "focus_version": None,
             "focus_frame": None,  # unscanned frame the viewer asked for, or None
@@ -576,9 +592,9 @@ def analyze_badminton_video(
         def all_candidates() -> list[HitEvent]:
             return [event for key in sorted(cluster_candidates) for event in cluster_candidates[key]]
 
-        def classify(cluster_events: list[HitEvent]) -> None:
+        def classify(first: int, cluster_events: list[HitEvent], event_frames: list[int]) -> None:
             t0 = time.time()
-            pipeline.set_event_frames([event.frame for event in all_candidates()])
+            pipeline.set_event_frames(event_frames)
             if shared_cache:
                 pipeline.prepare_event_cache(
                     cap,
@@ -641,7 +657,13 @@ def analyze_badminton_video(
                     ).tolist(),
                 })
             print(f"  [cluster] classified {len(cluster_events)} hit(s); {len(classified)} so far")
+            finished_clusters.add(first)
             stream["classify_time"] += time.time() - t0
+
+        def wait_for_classifier(allowed: int = 0) -> None:
+            """Wait until at most ``allowed`` tasks are left; an error in one (or a cancelled job) is raised here."""
+            while pending and (len(pending) > allowed or pending[0].done()):
+                pending.pop(0).result()
 
         def ordered_predictions() -> list[dict[str, Any]]:
             """Classified hits in frame order with their position among all candidates."""
@@ -695,7 +717,10 @@ def analyze_badminton_video(
                     found = filter_candidates(raw)
                     cluster_candidates[first] = found
                     if found:
-                        classify(found)
+                        frames = [event.frame for event in all_candidates()]
+                        pending.append(classifier_thread.submit(classify, first, found, frames))
+                    else:
+                        finished_clusters.add(first)
 
         def analyzed_ranges() -> list[list[float]]:
             """Video spans (seconds) whose hits are final: scanned, outside pending clusters."""
@@ -705,7 +730,7 @@ def analyze_badminton_video(
                 end = total_frames if run[1] == last_centre else run[1]
                 cursor = start
                 for first, last, _ in clusters_in(run):
-                    if first in cluster_candidates:
+                    if first in finished_clusters:
                         continue
                     if first > cursor:
                         spans.append([cursor, first])
@@ -720,10 +745,11 @@ def analyze_badminton_video(
                 return
             new_hits = len(classified) != stream["reported_hits"]
             now = time.time()
-            if not force and not new_hits and now - stream["last_report"] < PROGRESS_REPORT_SECONDS:
+            wait = REPORT_COST_FACTOR * stream["report_cost"] if new_hits else PROGRESS_REPORT_SECONDS
+            if not force and now - stream["last_report"] < wait:
                 return
-            stream["last_report"] = now
-            ranges = analyzed_ranges()
+            with state_lock:
+                ranges = analyzed_ranges()
             payload: dict[str, Any] = {
                 "duration_seconds": round(total_frames / fps, 2),
                 "analyzed_ranges": ranges,
@@ -739,6 +765,9 @@ def analyze_badminton_video(
                 on_progress(payload)
             except Exception as progress_err:  # noqa: BLE001 - progress must not fail the job
                 print(f"[!] Warning: progress callback failed ({progress_err})")
+            stream["last_report"] = time.time()
+            if new_hits:
+                stream["report_cost"] = stream["last_report"] - now
 
         def poll_focus() -> None:
             """Remember a new seek of the viewer into video that is not scanned yet."""
@@ -781,17 +810,19 @@ def analyze_badminton_video(
             pass_state = {"seen": 0}
 
             def on_scored(raw: list[HitEvent], frontier: int) -> bool:
-                for event in raw[pass_state["seen"]:]:
-                    scores[event.frame] = event
-                    if event.score >= min_candidate_score:
-                        bisect.insort(strong, event.frame)
-                pass_state["seen"] = len(raw)
-                run = mark_scanned(start, frontier)
+                with state_lock:
+                    for event in raw[pass_state["seen"]:]:
+                        scores[event.frame] = event
+                        if event.score >= min_candidate_score:
+                            bisect.insort(strong, event.frame)
+                    pass_state["seen"] = len(raw)
+                    run = mark_scanned(start, frontier)
                 stream["batches_since_check"] += 1
                 if stream["batches_since_check"] >= CLUSTER_CHECK_BATCHES:
                     stream["batches_since_check"] = 0
                     close_clusters(run)
-                    report()
+                    pending.append(classifier_thread.submit(report))
+                    wait_for_classifier(2 * MAX_WAITING_CLUSTERS)
                     poll_focus()
                     focus_frame = stream["focus_frame"]
                     if focus_frame is not None and not (frontier <= focus_frame <= frontier + int(FOCUS_SOON_SECONDS * fps)):
@@ -815,7 +846,7 @@ def analyze_badminton_video(
             )
             for run in list(runs):
                 close_clusters(run)
-            report(force=True)
+            pending.append(classifier_thread.submit(report, True))
 
         if extra_hit_checkpoint is None:
             start = next_pass_start()
@@ -849,18 +880,20 @@ def analyze_badminton_video(
             strong[:] = sorted(c for c, e in scores.items() if e.score >= min_candidate_score)
             if scores:
                 close_clusters(mark_scanned(first_centre, last_centre))
-        if any(not closable or first not in cluster_candidates
+        wait_for_classifier()
+        if any(not closable or first not in finished_clusters
                for run in runs for first, _, closable in clusters_in(run)):
             raise RuntimeError("streamed scan left hit clusters unclassified")
         events = all_candidates()
         classified = ordered_predictions()
         classify_time = stream["classify_time"]
-        scan_time = time.time() - t0_scan - classify_time
+        scan_time = time.time() - t0_scan  # classification runs during the scan
         print(
             f"[+] Scored {len(scores)} windows -> Found {len(events)} candidate hits "
             f"(scan {scan_time:.1f}s, classification {classify_time:.1f}s)"
         )
     finally:
+        classifier_thread.shutdown(cancel_futures=True)
         cap.release()
 
     print("\n--- STEP 4/5: RALLY SEGMENTATION & REFINEMENT ---")

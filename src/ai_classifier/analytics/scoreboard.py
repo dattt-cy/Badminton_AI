@@ -113,14 +113,11 @@ def pick_scoreboard_layout(crops_by_layout: dict[str, dict[int, Any]], samples: 
         frames = sorted(crops)
         step = max(1, len(frames) // samples)
         column_share = BWF_SCOREBOARD_COLUMN_SHARE.get(name)
+        crop_reader = ScoreCropReader(reader, column_share, strict=True, games_won=name in GAMES_WON_COLUMN_LAYOUTS)
         furthest_column = 0
         reads = 0
         for frame_index in frames[::step][:samples]:
-            crop = crops[frame_index]
-            reading = read_score_and_column(
-                crop, (0, crop.shape[0], 0, crop.shape[1]), reader, column_share, strict=True,
-                games_won=name in GAMES_WON_COLUMN_LAYOUTS,
-            )
+            reading = crop_reader.read(crops[frame_index])
             if reading is None:
                 continue
             column = reading[1]
@@ -306,6 +303,35 @@ def _rightmost_per_row(
     if len(single) == 1 and len(str(single[0])) == 2:
         return (int(str(single[0])[0]), int(str(single[0])[1])), 0.0, []
     return None
+
+
+# Largest change of brightness (0-255), averaged over 3x3 px, at which a score crop still
+# shows what the one before did; digits differ by 100 or more, video noise by a few.
+UNCHANGED_CROP_LEVELS = 8
+
+
+class ScoreCropReader:
+    """:func:`read_score_and_column` over successive crops of one layout, without reading an
+    unchanged scoreboard again (45% of the samples of two full matches, same score events)."""
+
+    def __init__(self, reader: Any, column_share: float | None, **options: Any):
+        self.reader, self.column_share, self.options = reader, column_share, options
+        self.blocks: Any = None
+        self.reading: tuple[Score, int | None] | None = None
+
+    def read(self, crop: Any) -> tuple[Score, int | None] | None:
+        height, width = crop.shape[:2]
+        blocks = cv2.resize(
+            _whiteness(crop), (max(1, width // 3), max(1, height // 3)), interpolation=cv2.INTER_AREA
+        ).astype(np.int16)
+        if (
+            self.blocks is None
+            or self.blocks.shape != blocks.shape
+            or np.abs(blocks - self.blocks).max() >= UNCHANGED_CROP_LEVELS
+        ):
+            self.blocks = blocks
+            self.reading = read_score_and_column(crop, (0, height, 0, width), self.reader, self.column_share, **self.options)
+        return self.reading
 
 
 # The first reading of a new game, taken a point or two after its 0-0 at most.
@@ -519,6 +545,7 @@ def extract_score_events(
     tracker = ScoreChangeTracker(confirmations_required=confirmations_required)
     column_share = BWF_SCOREBOARD_COLUMN_SHARE.get(layout or "")
     games_won = layout in GAMES_WON_COLUMN_LAYOUTS
+    crop_reader = ScoreCropReader(reader, column_share, games_won=games_won)
     reads = 0
     try:
         for frame_index in range(0, total_frames, max(1, sample_interval_frames)):
@@ -526,9 +553,7 @@ def extract_score_events(
                 crop = roi_crops.get(frame_index)
                 if crop is None:
                     continue
-                reading = read_score_and_column(
-                    crop, (0, crop.shape[0], 0, crop.shape[1]), reader, column_share, games_won=games_won
-                )
+                reading = crop_reader.read(crop)
             else:
                 capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
                 success, frame = capture.read()
