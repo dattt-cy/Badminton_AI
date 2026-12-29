@@ -11,7 +11,7 @@ Canonical Production Pipeline:
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -67,6 +67,8 @@ SAME_EVENT_FRAMES = 8
 POSE_GROUP_FRAMES = 64
 POSE_ARGS = dict(verbose=False, device=DEVICE, half=DEVICE.type == "cuda", imgsz=960, conf=0.20)
 _letterbox_pool: ThreadPoolExecutor | None = None
+# Runs the next pose group while the hits of the current one are classified.
+_pose_ahead_pool = ThreadPoolExecutor(1, thread_name_prefix="pose-ahead")
 
 
 def _pose_groups(model: YOLO, groups: list[list[np.ndarray]]) -> list[list]:
@@ -169,7 +171,7 @@ class SequentialFrameReader:
     short forward gap is decoded through instead of seeking.
     """
 
-    def __init__(self, cap: cv2.VideoCapture, capacity: int = 192, max_forward_gap: int = 90):
+    def __init__(self, cap: cv2.VideoCapture, capacity: int = 256, max_forward_gap: int = 90):
         self.cap = cap
         self.capacity = capacity
         self.max_forward_gap = max_forward_gap
@@ -211,6 +213,13 @@ class SequentialFrameReader:
         return frames, indices
 
 
+    def cached(self, start: int, end: int) -> tuple[list[np.ndarray], list[int]] | None:
+        """Frames start..end when all of them are kept, without touching the video."""
+        indices = list(range(start, end + 1))
+        frames = [self.frames.get(index) for index in indices]
+        return None if any(frame is None for frame in frames) else (frames, indices)
+
+
 class AlignedVideoPipeline:
     def __init__(
         self,
@@ -239,6 +248,8 @@ class AlignedVideoPipeline:
         # video.  They intentionally store compact numpy records, not decoded
         # video frames, so a long match does not consume gigabytes of RAM.
         self._pose_cache: dict[int, dict] = {}
+        self._pose_pending: list[tuple[int, int]] = []  # frame spans whose pose is still to run
+        self._pose_ahead: tuple[int, Future] | None = None  # first frame and task of the group running ahead
         self._shuttle_cache: dict[int, tuple[float, float]] = {}
         self._tracknet_resize_cache: dict[int, np.ndarray] = {}
         self._reader: SequentialFrameReader | None = None
@@ -255,6 +266,10 @@ class AlignedVideoPipeline:
     def _read_range(self, cap: cv2.VideoCapture, start: int, end: int) -> tuple[list[np.ndarray], list[int]]:
         if self._reader is None or self._reader.cap is not cap:
             self._reader = SequentialFrameReader(cap)
+        kept = self._reader.cached(start, end)
+        if kept is not None:
+            return kept
+        self.wait_for_pose()  # the group running ahead reads the same video
         return self._reader.read(start, end)
 
     @staticmethod
@@ -319,14 +334,12 @@ class AlignedVideoPipeline:
             return record
 
         boxes = res.boxes.xyxy.cpu().numpy() if res.boxes is not None else np.empty((0, 4))
-        for index, kpts_t in enumerate(res.keypoints.data):
+        # One transfer per frame: each .cpu() waits for the GPU.
+        for index, person in enumerate(res.keypoints.data.cpu().numpy()):
             if index >= len(boxes):
                 continue
-            kpts = kpts_t[:, :2].cpu().numpy()
-            conf = (
-                kpts_t[:, 2].cpu().numpy()
-                if kpts_t.shape[-1] >= 3 else np.ones(17, dtype=np.float32)
-            )
+            kpts = person[:, :2]
+            conf = person[:, 2] if person.shape[-1] >= 3 else np.ones(17, dtype=np.float32)
             if conf[15] >= 0.20 and conf[16] >= 0.20:
                 ankles = (kpts[15] + kpts[16]) / 2.0
             elif conf[15] >= 0.20:
@@ -387,11 +400,16 @@ class AlignedVideoPipeline:
         contact_refine_radius: int = 6,
         chunk_frames: int = 192,
         cache_shuttle: bool = False,
+        lazy: bool = False,
     ) -> dict[str, int]:
         """Precompute pose once for the union of all hit windows.
 
         This is intended for a brand-new video: the cache is built in memory in
         the same run, then reused by every event. No persistent cache is needed.
+
+        With ``lazy`` each pose group runs when :meth:`extract_features` first needs one of
+        its frames, in the same groups. Events taken in frame order then use the frames just
+        decoded for their pose, where the whole region first meant decoding it twice.
         """
         radius = max(0, int(contact_refine_radius))
         if self.context_window:
@@ -402,6 +420,13 @@ class AlignedVideoPipeline:
         )
         requested = sum(end - start + 1 for start, end in ranges)
         print(f"[*] Precomputing shared pose: {len(ranges)} regions, {requested} unique frames")
+        if lazy:
+            self._pose_pending = [
+                (start, min(region_end, start + POSE_GROUP_FRAMES - 1))
+                for region_start, region_end in ranges
+                for start in range(region_start, region_end + 1, POSE_GROUP_FRAMES)
+            ]
+            return {"regions": len(ranges), "unique_frames": requested}
         for region_start, region_end in ranges:
             chunk_start = region_start
             while chunk_start <= region_end:
@@ -439,6 +464,34 @@ class AlignedVideoPipeline:
             "pose_frames": len(self._pose_cache),
             "shuttle_frames": len(self._shuttle_cache),
         }
+
+    def _run_pending_pose(self, cap: cv2.VideoCapture, last_frame: int) -> None:
+        """Pose for the lazy groups that start at or before ``last_frame``."""
+        if self._reader is None or self._reader.cap is not cap:
+            self._reader = SequentialFrameReader(cap)
+        if self._pose_ahead is not None and self._pose_ahead[0] <= last_frame:
+            self.wait_for_pose()
+        while self._pose_pending and self._pose_pending[0][0] <= last_frame:
+            self.wait_for_pose()
+            self._run_pose_group(*self._pose_pending.pop(0))
+        if (
+            self._pose_ahead is None and self._pose_pending
+            and self._pose_pending[0][0] <= last_frame + POSE_GROUP_FRAMES
+        ):
+            start, end = self._pose_pending.pop(0)
+            self._pose_ahead = start, _pose_ahead_pool.submit(self._run_pose_group, start, end)
+
+    def _run_pose_group(self, start: int, end: int) -> None:
+        frames, indices = self._reader.read(start, end)
+        if frames:
+            for frame_index, result in zip(indices, _pose_groups(self.pose_model, [frames])[0]):
+                self._pose_cache[frame_index] = self._decode_pose_result(result)
+
+    def wait_for_pose(self) -> None:
+        """Finish the pose group running ahead; nothing else may use the video or the pose model before."""
+        if self._pose_ahead is not None:
+            task, self._pose_ahead = self._pose_ahead[1], None
+            task.result()
 
     def set_event_frames(self, frames: list[int]) -> None:
         """Register every candidate hit of the video so a long context window can stop at its neighbours."""
@@ -492,6 +545,7 @@ class AlignedVideoPipeline:
         start_f = max(0, hf_clip - decode_before - refine_radius)
         end_f = min(total_frames - 1, hf_clip + decode_after + refine_radius)
 
+        self._run_pending_pose(cap, end_f)
         frames_bgr, frame_indices = self._read_range(cap, start_f, end_f)
 
         if len(frames_bgr) < 20:
@@ -513,6 +567,7 @@ class AlignedVideoPipeline:
         missing_pose = [frame for frame in frame_indices if frame not in self._pose_cache]
         if missing_pose:
             # Backward-compatible single-event pose path.
+            self.wait_for_pose()
             with torch.inference_mode():
                 pose_results = self.pose_model(
                     frames_bgr, verbose=False, device=DEVICE,

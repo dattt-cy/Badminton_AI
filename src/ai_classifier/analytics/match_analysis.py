@@ -125,8 +125,34 @@ def _has_game_point(side: int, other: int) -> bool:
     return won == 30 or (won >= 21 and won - other >= 2)
 
 
-def _game_of_each_rally(rallies: list[list[dict[str, Any]]], fps: float, game_break_seconds: float) -> list[int]:
-    """Game number of each rally: a pause of ``game_break_seconds`` or more starts a new game.
+# No rally for this long before the video ends: the match is over, not cut off.
+MATCH_OVER_SECONDS = 60.0
+
+
+def _score_continues(ocr_events: list[dict[str, Any]], pause_end: float) -> bool:
+    """The scoreboard went on counting over a pause, so the game did too (an injury, a wet court).
+
+    One point is not enough: broadcasts may show a finished game's last point after the break.
+    """
+    before = [ev for ev in ocr_events if float(ev.get("time_seconds", 0.0)) <= pause_end]
+    after = [ev for ev in ocr_events if float(ev.get("time_seconds", 0.0)) > pause_end][:2]
+    if not before or len(after) < 2:
+        return False
+    old = before[-1]
+    return all(
+        ev.get("game") == old.get("game") and ev["score"][0] >= old["score"][0] and ev["score"][1] >= old["score"][1]
+        for ev in after
+    )
+
+
+def _game_of_each_rally(
+    rallies: list[list[dict[str, Any]]],
+    fps: float,
+    game_break_seconds: float,
+    ocr_events: list[dict[str, Any]] | None = None,
+) -> list[int]:
+    """Game number of each rally: a pause of ``game_break_seconds`` or more starts a new game,
+    unless the scoreboard shows the same game going on.
 
     In ShuttleSet every between-game break lasts 105 s or more, while fewer than 0.2%
     of within-game pauses exceed 100 s.
@@ -135,7 +161,11 @@ def _game_of_each_rally(rallies: list[list[dict[str, Any]]], fps: float, game_br
     game, previous_end = 1, None
     for hits in rallies:
         start, end = _rally_bounds_seconds(hits, fps)
-        if previous_end is not None and start - previous_end >= game_break_seconds:
+        if (
+            previous_end is not None
+            and start - previous_end >= game_break_seconds
+            and not _score_continues(ocr_events or [], start)
+        ):
             game += 1
         games.append(game)
         previous_end = end
@@ -182,7 +212,7 @@ def normalize_player_ends(
     rallies = _rally_groups(predictions)
     if not rallies:
         return []
-    games = _game_of_each_rally(rallies, fps, game_break_seconds)
+    games = _game_of_each_rally(rallies, fps, game_break_seconds, (scoreboard_ocr or {}).get("events"))
     swapped = [False] * len(rallies)
     for i, game in enumerate(games):
         if game % 2 == 0:
@@ -380,7 +410,7 @@ def analyze_scoreboard(
         if float(initial_time) > first_end + 30.0:
             initial_score = None
     game_of_rally = dict(zip(
-        rally_keys, _game_of_each_rally([rallies_dict[k] for k in rally_keys], fps, game_break_seconds)
+        rally_keys, _game_of_each_rally([rallies_dict[k] for k in rally_keys], fps, game_break_seconds, ocr_events)
     ))
 
     if initial_score and isinstance(initial_score, (list, tuple)) and len(initial_score) == 2:
@@ -428,6 +458,18 @@ def analyze_scoreboard(
         )
         partial_start = r_id == min(rally_keys) and starts_near_video_edge and hits[0].get("stroke") != "serve"
         partial_end = r_id == max(rally_keys) and ends_near_video_edge
+
+        # A point shown since the last rally belongs to one that was not detected; the score still counts.
+        for ev_idx, ev in enumerate(ocr_events):
+            if (
+                rally_summaries
+                and ev_idx not in used_ocr_idx
+                and int(ev.get("game", game_number)) == game_number
+                and rally_summaries[-1]["end_time_seconds"] - 3.0 <= float(ev.get("time_seconds", 0.0)) < min(start_sec, end_sec - 3.0)
+            ):
+                used_ocr_idx.add(ev_idx)
+                score = to_court_order(ev["score"], ev, r_id in swapped_rallies)
+                curr_score = [int(score[0]), int(score[1])]
 
         # 1. Check for matching OCR event occurring at or immediately after this rally
         matched_ev = None
@@ -491,10 +533,13 @@ def analyze_scoreboard(
                 else:
                     winner, reason = stroke_winner, stroke_reason
 
-                # The next rally starts a new game, so this one ended the game: when only one side had
-                # game point, that side won it, whatever the last stroke suggests (a net shot that
+                # The next rally starts a new game, or the match is over, so this one ended the game:
+                # when only one side had game point, that side won it, whatever the last stroke suggests (a net shot that
                 # touched the net reads as a winner for its hitter).
-                ends_game = i + 1 < len(rally_keys) and game_of_rally[rally_keys[i + 1]] != game_of_rally[r_id]
+                if i + 1 < len(rally_keys):
+                    ends_game = game_of_rally[rally_keys[i + 1]] != game_of_rally[r_id]
+                else:
+                    ends_game = total_frames is not None and total_frames / fps - end_sec >= MATCH_OVER_SECONDS
                 if ends_game:
                     upper_gp = _has_game_point(curr_score[0], curr_score[1])
                     lower_gp = _has_game_point(curr_score[1], curr_score[0])

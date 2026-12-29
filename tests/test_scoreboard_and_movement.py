@@ -153,3 +153,21 @@ def test_score_tracker_follows_the_reset_of_a_new_game():
     assert [e["game"] for e in tracker.events] == [1, 2]
     assert tracker.events[1]["previous_score"] == [0, 0]
     assert tracker.initial == (20, 19)
+
+
+def test_score_tracker_ignores_two_digit_scores_read_as_one_digit():
+    # World Tour Finals 2020, Kosetskaya - Li: 13-13 stayed on screen read as 1-3, 13-15 as 1-5.
+    tracker = ScoreChangeTracker(confirmations_required=2, resync_confirmations=4)
+    readings = [(12, 13)] * 3 + [(13, 13)] * 3 + [(1, 3)] * 8 + [(13, 14)] * 3 + [(13, 15)] * 3
+    readings += [(1, 5)] * 8 + [(13, 16)] * 3
+    for i, score in enumerate(readings):
+        tracker.observe(score, frame=i * 30, fps=30.0)
+    assert [e["score"] for e in tracker.events] == [[13, 13], [13, 14], [13, 15], [13, 16]]
+    assert {e["game"] for e in tracker.events} == {1}
+
+
+def test_score_tracker_starts_a_new_game_whose_score_repeats_digits_of_the_last():
+    tracker = ScoreChangeTracker(confirmations_required=2, resync_confirmations=4)
+    for i, score in enumerate([(19, 10)] * 3 + [(20, 10)] * 3 + [(2, 0)] * 5 + [(3, 0)] * 3):
+        tracker.observe(score, frame=i * 30, fps=30.0)
+    assert [e["game"] for e in tracker.events] == [1, 2]
