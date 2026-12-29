@@ -486,6 +486,7 @@ def analyze_badminton_video(
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video stream: {video_path}")
+    pipeline = None
     try:
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -894,6 +895,8 @@ def analyze_badminton_video(
         )
     finally:
         classifier_thread.shutdown(cancel_futures=True)
+        if pipeline is not None:
+            pipeline.wait_for_pose()  # before its video is closed
         cap.release()
 
     print("\n--- STEP 4/5: RALLY SEGMENTATION & REFINEMENT ---")
