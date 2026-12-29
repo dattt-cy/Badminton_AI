@@ -735,3 +735,38 @@ def test_scoreboard_gives_the_game_ending_rally_to_the_player_with_game_point():
     assert game_end["winner"] == "lower"
     assert game_end["win_reason"] == "game_point_rule"
     assert scoreboard["games"][0]["score_text"] == "14 - 21"
+
+
+def _ocr(*events):
+    """OCR events as (seconds, first row, second row, game); each is one point after the one before."""
+    return {"events": [
+        {"time_seconds": s, "previous_score": [a - (w == "first"), b - (w == "second")], "score": [a, b], "point_winner": w, "game": g}
+        for s, a, b, w, g in events
+    ]}
+
+
+def test_scoreboard_keeps_the_game_over_a_long_pause_when_the_score_goes_on():
+    # Thailand Open 2021 final: 163 s without a rally at 6-15, then 6-16 on the same scoreboard.
+    predictions = _rally(1, 0, "upper", "lower") + _rally(2, 900, "upper", "lower")
+    predictions += _rally(3, 900 + 160 * 30, "upper", "lower")
+    ocr = _ocr((3.0, 6, 14, "second", 2), (33.0, 6, 15, "second", 2), (193.0, 6, 16, "second", 2), (220.0, 6, 17, "second", 2))
+    scoreboard = analyze_scoreboard(predictions, scoreboard_ocr={**ocr, "initial_score": None})
+    assert len({r["game_number"] for r in scoreboard["rallies"]}) == 1
+
+
+def test_match_point_goes_to_its_holder_when_the_video_goes_on_after_the_last_rally():
+    predictions = [p for p in _game_ending_on_net_attack() if p["rally"] <= 35]
+    end = max(p["refined_frame"] for p in predictions)
+    over = analyze_scoreboard(predictions, total_frames=end + 90 * 30)["rallies"][-1]
+    assert (over["winner"], over["score_text"], over["win_reason"]) == ("lower", "14 - 21", "game_point_rule")
+    # A clip cut soon after the rally may be in the middle of the game.
+    cut = analyze_scoreboard(predictions, total_frames=end + 20 * 30)["rallies"][-1]
+    assert cut["win_reason"] != "game_point_rule"
+
+
+def test_scoreboard_counts_a_point_whose_rally_was_missed():
+    predictions = _rally(1, 0, "upper", "lower") + _rally(2, 60 * 30, "upper", "lower")
+    first, missed = (3.0, 1, 0, "first", 1), (30.0, 2, 0, "first", 1)
+    scoreboard = analyze_scoreboard(predictions, scoreboard_ocr={**_ocr(first, missed), "initial_score": [0, 0], "initial_time_seconds": 0.0})
+    last = scoreboard["rallies"][-1]
+    assert last["score_upper"] + last["score_lower"] == 3
