@@ -322,6 +322,15 @@ def _plausible_change(previous: Score, current: Score) -> bool:
     return delta in {(1, 0), (0, 1)}
 
 
+def _split_digits(previous: Score, current: Score) -> bool:
+    """Each number is one digit of the two-digit score before it (13-15 read as 1-5) in a game
+    that was more than a point from its end, so it is a misread and not the next game."""
+    one_point_from_end = max(previous) >= 29 or (max(previous) >= 20 and previous[0] != previous[1])
+    return not one_point_from_end and all(
+        old >= 10 and new < 10 and str(new) in str(old) for old, new in zip(previous, current)
+    )
+
+
 @dataclass
 class ScoreChangeTracker:
     """Follows the scoreboard through one video and records each confirmed point.
@@ -367,6 +376,7 @@ class ScoreChangeTracker:
             # even when it is first read a few points in (an edited video skips its 0-0).
             both_lowered = score[0] < previous[0] and score[1] < previous[1]
             misread = bool(self.game_points) and lowered and not both_lowered and sum(score) > NEW_GAME_MAX_POINTS
+            misread = misread or (bool(self.events) and _split_digits(previous, score))
         if misread:
             # Scores never go down within a game, and a new game starts near 0-0, so this is
             # a misread that stayed on screen (a 7 read as 1 for as long as the score shows).
