@@ -171,3 +171,26 @@ def test_score_tracker_starts_a_new_game_whose_score_repeats_digits_of_the_last(
     for i, score in enumerate([(19, 10)] * 3 + [(20, 10)] * 3 + [(2, 0)] * 5 + [(3, 0)] * 3):
         tracker.observe(score, frame=i * 30, fps=30.0)
     assert [e["game"] for e in tracker.events] == [1, 2]
+
+
+def test_the_last_point_counts_when_the_video_ends_before_it_is_confirmed():
+    tracker = ScoreChangeTracker(confirmations_required=2)
+    for frame, score in enumerate([(3, 5), (3, 6), (3, 6), (3, 6), (3, 7), None]):
+        tracker.observe(score, frame * 30, 30.0)
+    assert tracker.current == (3, 6)
+
+    tracker.finish(30.0)
+
+    assert tracker.current == (3, 7)
+    assert tracker.events[-1]["time_seconds"] == 4.0
+    assert tracker.events[-1]["point_winner"] == "second"
+
+
+def test_a_single_reading_that_was_contradicted_is_not_taken_at_the_end():
+    for last in [(3, 6), (8, 1)]:
+        tracker = ScoreChangeTracker(confirmations_required=2)
+        for frame, score in enumerate([(3, 6), (3, 6), (3, 7), last]):
+            tracker.observe(score, frame * 30, 30.0)
+        tracker.finish(30.0)
+        assert tracker.current == (3, 6)
+        assert tracker.events == []
