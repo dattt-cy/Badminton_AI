@@ -379,6 +379,7 @@ class ScoreChangeTracker:
     initial_reads: int = 0
     current: Score | None = None
     candidate: Score | None = None
+    candidate_frame: int = 0
     confirmations: int = 0
     resync_candidate: Score | None = None
     resync_count: int = 0
@@ -494,12 +495,24 @@ class ScoreChangeTracker:
         self.resync_count = 0
         if score != self.candidate:
             self.candidate = score
+            self.candidate_frame = frame
             self.confirmations = 1
             return
         self.confirmations += 1
         if self.confirmations < self.confirmations_required:
             return
+        self._record_point(score, frame, fps)
 
+    def finish(self, fps: float) -> None:
+        """Take a last point that was read too late in the video to be confirmed.
+
+        A clip often ends in a replay right after the scoreboard changes. The score was one point from the
+        last confirmed one and nothing readable contradicted it, which beats guessing who won the rally.
+        """
+        if self.candidate is not None and self.resync_candidate is None:
+            self._record_point(self.candidate, self.candidate_frame, fps)
+
+    def _record_point(self, score: Score, frame: int, fps: float) -> None:
         previous = self.current
         winner = "first" if score[0] > previous[0] else "second"
         self.events.append(
@@ -565,6 +578,7 @@ def extract_score_events(
                 tracker.observe(reading[0], frame_index, fps, reading[1])
     finally:
         capture.release()
+    tracker.finish(fps)
 
     return {
         "enabled": True,
